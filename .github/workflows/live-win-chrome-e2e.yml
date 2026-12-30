@@ -75,7 +75,7 @@ jobs:
             const page = await context.newPage();
             await page.goto("https://partner.mysafeprint.com/", { waitUntil: "domcontentloaded" });
             await page.evaluate((tok) => {
-              window.localStorage.setItem("msp_partner_token", tok);
+              window.localStorage.setItem("msp_partner_jwt", tok);
             }, loginData.token);
 
             // 2. Open Step 2 BEFORE installing Windows Helper -> confirm clean download card
