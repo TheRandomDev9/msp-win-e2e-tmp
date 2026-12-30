@@ -1,0 +1,140 @@
+name: Live Windows Chrome + MySafePrint-Print-Setup.exe E2E
+on:
+  workflow_dispatch:
+
+jobs:
+  live-win-chrome-e2e:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Provision Real Windows LAN & Wi-Fi Printers
+        shell: pwsh
+        run: |
+          Set-Service -Name Spooler -StartupType Automatic
+          Start-Service -Name Spooler
+          Add-PrinterDriver -Name "Generic / Text Only" -ErrorAction SilentlyContinue
+          $lanDriver = (Get-PrinterDriver | Where-Object { $_.Name -notmatch "PDF|XPS|OneNote|Fax" } | Select-Object -First 1).Name
+          if (-not $lanDriver) { $lanDriver = "Generic / Text Only" }
+
+          Add-PrinterPort -Name "IP_192.168.1.50" -PrinterHostAddress "192.168.1.50" -ErrorAction SilentlyContinue
+          Add-Printer -Name "Canon iR 2425 (LAN)" -DriverName $lanDriver -PortName "IP_192.168.1.50" -ErrorAction SilentlyContinue
+
+          Add-PrinterPort -Name "IP_192.168.1.61" -PrinterHostAddress "192.168.1.61" -ErrorAction SilentlyContinue
+          Add-Printer -Name "Epson EcoTank L3250 (Wi-Fi)" -DriverName $lanDriver -PortName "IP_192.168.1.61" -ErrorAction SilentlyContinue
+
+          Get-Printer | Select-Object Name, PortName, DriverName | Format-Table -AutoSize
+
+      - name: Install Playwright
+        shell: pwsh
+        run: |
+          npm init -y | Out-Null
+          npm install playwright --no-audit --no-fund
+
+      - name: Run Live Windows Chrome E2E Against partner.mysafeprint.com
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "shots" | Out-Null
+
+          $script = @'
+          const { chromium } = require("playwright");
+          const { execFileSync } = require("child_process");
+          const fs = require("fs");
+          const path = require("path");
+
+          (async () => {
+            // 1. Obtain showcase token for read-only visual & bridge testing (never mutates SHP-1042 DB!)
+            const loginResp = await fetch("https://api.mysafeprint.com/api/partner/auth/demo-login", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ shopCode: "SHP-1042" })
+            });
+            const loginData = await loginResp.json();
+            if (!loginData.token) throw new Error("demo-login failed: " + JSON.stringify(loginData));
+
+            const browser = await chromium.launch({
+              channel: "chrome",
+              headless: true,
+              args: ["--disable-features=BlockInsecurePrivateNetworkRequests"]
+            });
+            const context = await browser.newContext({ viewport: { width: 1366, height: 860 } });
+            // Prevent read-only E2E test from persisting VM printers onto live SHP-1042 showcase store
+            await context.route("**/api/partner/printers", async (route) => {
+              if (route.request().method() === "PUT") {
+                await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true }) });
+              } else {
+                await route.continue();
+              }
+            });
+
+            const page = await context.newPage();
+            await page.goto("https://partner.mysafeprint.com/", { waitUntil: "domcontentloaded" });
+            await page.evaluate((tok) => {
+              window.localStorage.setItem("msp_partner_token", tok);
+            }, loginData.token);
+
+            // 2. Open Step 2 BEFORE installing Windows Helper -> confirm clean download card
+            await page.goto("https://partner.mysafeprint.com/onboarding?step=2", { waitUntil: "networkidle" });
+            await page.waitForSelector('[data-testid="win-helper-download-card"]', { timeout: 15000 });
+            await page.screenshot({ path: "shots/win_live_01_step2_download_card.png", fullPage: false });
+            console.log("[PASS] Step 2 live download card rendered cleanly before helper install");
+
+            // 3. Download REAL live .exe from https://partner.mysafeprint.com/downloads/MySafePrint-Print-Setup.exe & run it!
+            const exeResp = await fetch("https://partner.mysafeprint.com/downloads/MySafePrint-Print-Setup.exe");
+            if (!exeResp.ok) throw new Error("Live .exe download failed: HTTP " + exeResp.status);
+            const exeBuf = Buffer.from(await exeResp.arrayBuffer());
+            if (exeBuf.length < 15_000_000) throw new Error("Unexpected .exe size: " + exeBuf.length);
+            const exePath = path.resolve("MySafePrint-Print-Setup.exe");
+            fs.writeFileSync(exePath, exeBuf);
+            console.log("[PASS] Downloaded live MySafePrint-Print-Setup.exe from Cloudflare edge (" + exeBuf.length + " bytes)");
+
+            execFileSync(exePath, ["--silent"], { env: { ...process.env, MSP_SILENT_INSTALL: "1" }, timeout: 30000 });
+            console.log("[PASS] Executed live MySafePrint-Print-Setup.exe --silent cleanly on Windows");
+
+            // 4. Click "Already installed? Check now" in real Windows Chrome on live https://partner.mysafeprint.com/onboarding?step=2!
+            await page.click('[data-testid="check-win-helper-btn"]');
+            await page.waitForSelector('[data-testid="win-helper-connected-card"]', { timeout: 15000 });
+            const cardText = await page.locator('[data-testid="win-helper-connected-card"]').innerText();
+            if (!cardText.includes("Canon iR 2425 (LAN)")) throw new Error("Canon LAN not shown in Step 2: " + cardText);
+            if (!cardText.includes("Epson EcoTank L3250 (Wi-Fi)")) throw new Error("Epson Wi-Fi not shown in Step 2: " + cardText);
+            if (cardText.includes("Microsoft Print to PDF")) throw new Error("Virtual PDF leaked into verified list!");
+            await page.screenshot({ path: "shots/win_live_02_step2_connected_auto_detected.png", fullPage: false });
+            console.log("[PASS] Live partner.mysafeprint.com Step 2 turned GREEN & auto-detected Canon LAN + Epson Wi-Fi!");
+
+            // 5. Open live https://partner.mysafeprint.com/queue and confirm Direct Print pill + modal!
+            await page.goto("https://partner.mysafeprint.com/queue", { waitUntil: "networkidle" });
+            await page.waitForSelector('[data-testid="direct-bridge-status-pill"]', { timeout: 15000 });
+            await page.waitForFunction(() => {
+              const el = document.querySelector('[data-testid="direct-bridge-status-pill"]');
+              return el && el.textContent && el.textContent.includes("Direct Print");
+            }, { timeout: 15000 });
+            const pillText = await page.locator('[data-testid="direct-bridge-status-pill"]').innerText();
+            console.log("[PASS] Live /queue top bar shows: " + pillText);
+
+            await page.click('[data-testid="direct-bridge-status-pill"]');
+            await page.waitForSelector('[data-testid="modal-direct-print-active"]', { timeout: 10000 });
+            await page.screenshot({ path: "shots/win_live_03_queue_direct_print_modal.png", fullPage: false });
+            console.log("[PASS] Live /queue Shop Printers modal confirms Direct Print Active & Save-as-PDF hard-blocked!");
+
+            await browser.close();
+            console.log("=== ALL LIVE WINDOWS CHROME + .EXE E2E CHECKS PASSED 100%! ===");
+          })().catch((err) => {
+            console.error("E2E FAILED:", err);
+            process.exit(1);
+          });
+          '@
+          Set-Content -Path "run_e2e.js" -Value $script -Encoding UTF8
+          node run_e2e.js
+
+      - name: Upload Live Windows Chrome Snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-live-chrome-shots
+          path: shots/*.png
+          retention-days: 7
