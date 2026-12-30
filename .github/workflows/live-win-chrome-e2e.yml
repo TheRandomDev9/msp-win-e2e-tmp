@@ -48,7 +48,6 @@ jobs:
           const path = require("path");
 
           (async () => {
-            // 1. Obtain showcase token for read-only visual & bridge testing (never mutates SHP-1042 DB!)
             const loginResp = await fetch("https://api.mysafeprint.com/api/partner/auth/demo-login", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -57,13 +56,22 @@ jobs:
             const loginData = await loginResp.json();
             if (!loginData.token) throw new Error("demo-login failed: " + JSON.stringify(loginData));
 
+            // Launch real Windows Chrome with Local Network Access granted (simulating user clicking Allow once)
             const browser = await chromium.launch({
               channel: "chrome",
               headless: true,
-              args: ["--disable-features=BlockInsecurePrivateNetworkRequests"]
+              args: [
+                "--disable-features=BlockInsecurePrivateNetworkRequests,LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults"
+              ]
             });
             const context = await browser.newContext({ viewport: { width: 1366, height: 860 } });
-            // Prevent read-only E2E test from persisting VM printers onto live SHP-1042 showcase store
+            try {
+              await context.grantPermissions(["local-network-access"], { origin: "https://partner.mysafeprint.com" });
+            } catch (e) {
+              console.log("grantPermissions note:", e.message);
+            }
+
+            // Keep live SHP-1042 showcase DB 100% untouched during read-only test
             await context.route("**/api/partner/printers", async (route) => {
               if (route.request().method() === "PUT") {
                 await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true }) });
@@ -73,18 +81,24 @@ jobs:
             });
 
             const page = await context.newPage();
+            page.on("console", (msg) => {
+              if (msg.type() === "error" || msg.type() === "warning") {
+                console.log("[CHROME " + msg.type() + "]", msg.text());
+              }
+            });
+
             await page.goto("https://partner.mysafeprint.com/", { waitUntil: "domcontentloaded" });
             await page.evaluate((tok) => {
               window.localStorage.setItem("msp_partner_jwt", tok);
             }, loginData.token);
 
-            // 2. Open Step 2 BEFORE installing Windows Helper -> confirm clean download card
+            // 1. Open Step 2 BEFORE installing Windows Helper
             await page.goto("https://partner.mysafeprint.com/onboarding?step=2", { waitUntil: "networkidle" });
             await page.waitForSelector('[data-testid="win-helper-download-card"]', { timeout: 15000 });
             await page.screenshot({ path: "shots/win_live_01_step2_download_card.png", fullPage: false });
             console.log("[PASS] Step 2 live download card rendered cleanly before helper install");
 
-            // 3. Download REAL live .exe from https://partner.mysafeprint.com/downloads/MySafePrint-Print-Setup.exe & run it!
+            // 2. Download REAL live .exe from https://partner.mysafeprint.com/downloads/MySafePrint-Print-Setup.exe & run it!
             const exeResp = await fetch("https://partner.mysafeprint.com/downloads/MySafePrint-Print-Setup.exe");
             if (!exeResp.ok) throw new Error("Live .exe download failed: HTTP " + exeResp.status);
             const exeBuf = Buffer.from(await exeResp.arrayBuffer());
@@ -96,7 +110,21 @@ jobs:
             execFileSync(exePath, ["--silent"], { env: { ...process.env, MSP_SILENT_INSTALL: "1" }, timeout: 30000 });
             console.log("[PASS] Executed live MySafePrint-Print-Setup.exe --silent cleanly on Windows");
 
-            // 4. Click "Already installed? Check now" in real Windows Chrome on live https://partner.mysafeprint.com/onboarding?step=2!
+            // Sanity-check localhost directly from Node & from inside Windows Chrome
+            const nodeHealth = await fetch("http://127.0.0.1:47891/health").then((r) => r.json());
+            console.log("[PASS] Local Windows helper alive with", nodeHealth.verifiedPrinters.length, "physical printers");
+
+            const browserProbe = await page.evaluate(async () => {
+              try {
+                const r = await fetch("http://127.0.0.1:47891/health", { cache: "no-store" });
+                return { ok: r.ok, status: r.status, body: await r.text() };
+              } catch (e) {
+                return { ok: false, err: String(e) };
+              }
+            });
+            console.log("[CHROME PROBE]", JSON.stringify(browserProbe).slice(0, 300));
+
+            // 3. Click "Already installed? Check now" in real Windows Chrome on live https://partner.mysafeprint.com/onboarding?step=2!
             await page.click('[data-testid="check-win-helper-btn"]');
             await page.waitForSelector('[data-testid="win-helper-connected-card"]', { timeout: 15000 });
             const cardText = await page.locator('[data-testid="win-helper-connected-card"]').innerText();
@@ -106,7 +134,7 @@ jobs:
             await page.screenshot({ path: "shots/win_live_02_step2_connected_auto_detected.png", fullPage: false });
             console.log("[PASS] Live partner.mysafeprint.com Step 2 turned GREEN & auto-detected Canon LAN + Epson Wi-Fi!");
 
-            // 5. Open live https://partner.mysafeprint.com/queue and confirm Direct Print pill + modal!
+            // 4. Open live https://partner.mysafeprint.com/queue and confirm Direct Print pill + modal!
             await page.goto("https://partner.mysafeprint.com/queue", { waitUntil: "networkidle" });
             await page.waitForSelector('[data-testid="direct-bridge-status-pill"]', { timeout: 15000 });
             await page.waitForFunction(() => {
